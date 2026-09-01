@@ -9,6 +9,7 @@
 #include "memory.h"
 #include "fpga_spi.h"
 #include "patch.h"
+#include "smc.h"
 #include "timer.h"
 #include "crc32.h"
 
@@ -201,6 +202,44 @@ static void sram_write_from_buf(uint32_t addr, const uint8_t *buf, uint16_t len)
     FPGA_DESELECT();
 }
 
+/* Determine the header-offset correction factor for an IPS patch.
+ * If the IPS was authored using a ROM with a copier header (common for
+ * older IPS tools), its record offsets include those 512 header bytes.
+ * When the ROM was loaded into SRAM without the header (rom_header_size==0
+ * but the IPS starts below offset 512) we auto-detect this and compensate
+ * so that the patch data lands at the correct SRAM positions.
+ *
+ * Secondary detection: IPS authored from a headered ROM where every record
+ * offset includes the 512-byte copier header, and the lowest record still
+ * sits above the min_offset threshold.  A reliable fingerprint is
+ * max_end == (power-of-2 ROM size) + 512 — the exact file size of a headered
+ * ROM image.  Example: Mario Kart R has max_end = 0x100200 = 1 MB + 512, so
+ * max_end - 512 = 0x100000 = 2^20.
+ *
+ * Shared by ips_apply() and the pre-patch probe so the two can never
+ * disagree about where a record lands. */
+static uint32_t ips_calc_adj(uint32_t rom_header_size, uint32_t min_offset,
+                             uint32_t max_end) {
+    uint32_t adj = rom_header_size;
+    if (adj == 0 && min_offset < 512)
+        adj = 512;
+    if (adj == 0 && max_end > 512) {
+        uint32_t maybe_romsize = max_end - 512;
+        if (maybe_romsize && (maybe_romsize & (maybe_romsize - 1)) == 0)
+            adj = 512;
+    }
+    return adj;
+}
+
+/* Does this patch path name a BPS patch?  Anything else is treated as IPS,
+ * which is what patch_apply() has always done. */
+static int patch_is_bps(const uint8_t *path) {
+    const char *dot = NULL;
+    for (const char *p = (const char *)path; *p; p++)
+        if (*p == '.') dot = p;
+    return dot && istartswith(dot + 1, "BPS", 3) && dot[4] == 0;
+}
+
 uint32_t ips_apply(uint32_t sram_addr, uint8_t index, uint32_t rom_base_addr,
                    uint32_t original_rom_size, uint32_t rom_header_size) {
     if (index < 1 || index > IPS_MAX_PATCHES) return 0;
@@ -271,26 +310,7 @@ uint32_t ips_apply(uint32_t sram_addr, uint8_t index, uint32_t rom_base_addr,
 
     /* If the patch writes beyond the original ROM, zero-fill the extension
      * so that gaps between IPS records contain 0x00 as expected by the hack. */
-    /* Determine the header-offset correction factor.
-     * If the IPS was authored using a ROM with a copier header (common for
-     * older IPS tools), its record offsets include those 512 header bytes.
-     * When the ROM was loaded into SRAM without the header (rom_header_size==0
-     * but the IPS starts below offset 512) we auto-detect this and compensate
-     * so that the patch data lands at the correct SRAM positions. */
-    adj = rom_header_size;
-    if (adj == 0 && min_offset < 512)
-        adj = 512;
-    /* Secondary detection: IPS authored from a headered ROM where every
-     * record offset includes the 512-byte copier header, and the last
-     * record happens to end past the min_offset threshold.  A reliable
-     * fingerprint is max_end == (power-of-2 ROM size) + 512 — the exact
-     * file size of a headered ROM image.  Example: Mario Kart R has
-     * max_end = 0x100200 = 1 MB + 512, so max_end - 512 = 0x100000 = 2^20. */
-    if (adj == 0 && max_end > 512) {
-        uint32_t maybe_romsize = max_end - 512;
-        if (maybe_romsize && (maybe_romsize & (maybe_romsize - 1)) == 0)
-            adj = 512;
-    }
+    adj = ips_calc_adj(rom_header_size, min_offset, max_end);
     if (adj > 0)
         printf("IPS: header offset correction: %lu bytes\n", (unsigned long)adj);
 
@@ -659,6 +679,436 @@ uint32_t bps_apply(uint32_t sram_addr, uint8_t index, uint32_t rom_base_addr,
     return err ? 0 : target_size;
 }
 
+/* ------------------------------------------------------------------
+ * Pre-patch header probe -- see patch.h for what this is for.
+ * ------------------------------------------------------------------ */
+
+/* One window of the patched image that the probe reconstructs.  addr/len are
+ * in ROM-file space; off is where the window's bytes live in probe_data. */
+typedef struct {
+    uint32_t addr;
+    uint16_t len;
+    uint16_t off;
+} probe_range_t;
+
+/* Six header slots of sizeof(snes_header_t) (80) bytes plus the reset-vector
+ * byte each of them points at.  Sized with slack so the layout can grow
+ * without silently truncating. */
+#define PROBE_MAX_RANGES  12
+#define PROBE_DATA_SIZE   768
+
+/* A BPS SourceCopy that lands in a probed window needs bytes from the ROM
+ * file, which cannot be open at the same time as the patch file (fileops
+ * has a single FIL).  Those reads are recorded here and replayed once the
+ * patch file is closed. */
+#define PROBE_MAX_FIXUPS  16
+typedef struct {
+    uint32_t src;   /* ROM-file offset to read from */
+    uint16_t dst;   /* destination index in probe_data */
+    uint16_t len;
+} probe_fixup_t;
+
+static probe_range_t probe_ranges[PROBE_MAX_RANGES];
+static uint8_t       probe_nranges;
+static uint8_t       probe_data[PROBE_DATA_SIZE] __attribute__((section(".ahbram")));
+static probe_fixup_t probe_fixups[PROBE_MAX_FIXUPS] __attribute__((section(".ahbram")));
+static uint8_t       probe_nfixups;
+static uint8_t       probe_ready;
+
+/* Clip [addr, addr+len) in ROM-file space against every probed window.
+ * addr is signed because IPS records can start below the copier header, in
+ * which case the leading bytes belong to the header and are dropped.
+ * src == NULL fills with val instead of copying. */
+static void probe_write(int32_t addr, uint32_t len, const uint8_t *src, uint8_t val) {
+    if (!len) return;
+    if (addr < 0) {
+        uint32_t skip = (uint32_t)(-addr);
+        if (skip >= len) return;
+        if (src) src += skip;
+        len -= skip;
+        addr = 0;
+    }
+    uint32_t a0 = (uint32_t)addr, a1 = a0 + len;
+    for (uint8_t i = 0; i < probe_nranges; i++) {
+        uint32_t r0 = probe_ranges[i].addr, r1 = r0 + probe_ranges[i].len;
+        if (a1 <= r0 || a0 >= r1) continue;
+        uint32_t s = (a0 > r0) ? a0 : r0;
+        uint32_t e = (a1 < r1) ? a1 : r1;
+        uint8_t *dst = probe_data + probe_ranges[i].off + (s - r0);
+        if (src) memcpy(dst, src + (s - a0), e - s);
+        else     memset(dst, val, e - s);
+    }
+}
+
+/* Does [addr, addr+len) touch any probed window? */
+static uint8_t probe_hits(int32_t addr, uint32_t len) {
+    if (!len) return 0;
+    if (addr < 0) {
+        uint32_t skip = (uint32_t)(-addr);
+        if (skip >= len) return 0;
+        len -= skip;
+        addr = 0;
+    }
+    uint32_t a0 = (uint32_t)addr, a1 = a0 + len;
+    for (uint8_t i = 0; i < probe_nranges; i++) {
+        uint32_t r0 = probe_ranges[i].addr, r1 = r0 + probe_ranges[i].len;
+        if (a1 > r0 && a0 < r1) return 1;
+    }
+    return 0;
+}
+
+/* Record "copy ROM-file bytes at src_base+k into every probed window that
+ * overlaps [addr, addr+len)" for replay after the patch file is closed.
+ * Returns 0 when the fixup table is full (the caller then marks the probe
+ * approximate rather than producing wrong bytes). */
+static uint8_t probe_defer(int32_t addr, uint32_t len, uint32_t src_base) {
+    if (!len) return 1;
+    if (addr < 0) {
+        uint32_t skip = (uint32_t)(-addr);
+        if (skip >= len) return 1;
+        src_base += skip;
+        len -= skip;
+        addr = 0;
+    }
+    uint32_t a0 = (uint32_t)addr, a1 = a0 + len;
+    for (uint8_t i = 0; i < probe_nranges; i++) {
+        uint32_t r0 = probe_ranges[i].addr, r1 = r0 + probe_ranges[i].len;
+        if (a1 <= r0 || a0 >= r1) continue;
+        uint32_t s = (a0 > r0) ? a0 : r0;
+        uint32_t e = (a1 < r1) ? a1 : r1;
+        if (probe_nfixups >= PROBE_MAX_FIXUPS) return 0;
+        probe_fixups[probe_nfixups].src = src_base + (s - a0);
+        probe_fixups[probe_nfixups].dst = probe_ranges[i].off + (s - r0);
+        probe_fixups[probe_nfixups].len = (uint16_t)(e - s);
+        probe_nfixups++;
+    }
+    return 1;
+}
+
+/* Overlay an IPS patch onto the probe windows.  Exact: every record is
+ * either applied or provably outside every window.  The patch file is
+ * already open and positioned at offset 0. */
+static uint8_t probe_ips(uint32_t rom_header_size, uint32_t rom_file_size,
+                         uint32_t *patched_size) {
+    UINT br;
+    uint8_t hdr[5], rec[3], sz[2];
+
+    f_read(&file_handle, hdr, 5, &br);
+    if (br != 5 || memcmp(hdr, "PATCH", 5) != 0) {
+        printf("patch probe: not an IPS file\n");
+        return 0;
+    }
+
+    /* Pass 1: extent scan, identical to ips_apply()'s. */
+    uint32_t max_end = 0, min_offset = 0xFFFFFFFFUL;
+    for (;;) {
+        f_read(&file_handle, rec, 3, &br);
+        if (br != 3) break;
+        if (rec[0] == 0x45 && rec[1] == 0x4F && rec[2] == 0x46) break; /* "EOF" */
+        f_read(&file_handle, sz, 2, &br);
+        if (br != 2) break;
+        uint32_t offset = ((uint32_t)rec[0] << 16) | ((uint32_t)rec[1] << 8) | rec[2];
+        uint16_t hunk   = ((uint16_t)sz[0] << 8) | sz[1];
+        if (offset < min_offset) min_offset = offset;
+        if (hunk == 0) {
+            uint8_t rle[3];
+            f_read(&file_handle, rle, 3, &br);
+            if (br != 3) break;
+            uint32_t cnt = ((uint32_t)rle[0] << 8) | rle[1];
+            if (offset + cnt > max_end) max_end = offset + cnt;
+        } else {
+            if (offset + (uint32_t)hunk > max_end) max_end = offset + hunk;
+            f_lseek(&file_handle, file_handle.fptr + hunk);
+        }
+    }
+
+    uint32_t adj = ips_calc_adj(rom_header_size, min_offset, max_end);
+    uint32_t adj_max_end = (max_end > adj) ? (max_end - adj) : 0;
+    *patched_size = adj_max_end + rom_header_size;
+    if (*patched_size < rom_file_size) *patched_size = rom_file_size;
+
+    /* Pass 2: apply the records that intersect a probed window.  A record's
+     * ROM-file position is (ips_offset - adj) + rom_header_size: ips_apply()
+     * writes it to SRAM at (ips_offset - adj), and SRAM holds the image with
+     * the copier header stripped. */
+    int32_t shift = (int32_t)rom_header_size - (int32_t)adj;
+    f_lseek(&file_handle, 5);
+    for (;;) {
+        f_read(&file_handle, rec, 3, &br);
+        if (br != 3) break;
+        if (rec[0] == 0x45 && rec[1] == 0x4F && rec[2] == 0x46) break;
+        f_read(&file_handle, sz, 2, &br);
+        if (br != 2) break;
+        uint32_t offset = ((uint32_t)rec[0] << 16) | ((uint32_t)rec[1] << 8) | rec[2];
+        uint16_t hunk   = ((uint16_t)sz[0] << 8) | sz[1];
+        int32_t  fbase  = (int32_t)offset + shift;
+
+        if (hunk == 0) {
+            uint8_t rle[3];
+            f_read(&file_handle, rle, 3, &br);
+            if (br != 3) break;
+            uint32_t cnt = ((uint32_t)rle[0] << 8) | rle[1];
+            probe_write(fbase, cnt, NULL, rle[2]);
+        } else if (!probe_hits(fbase, hunk)) {
+            f_lseek(&file_handle, file_handle.fptr + hunk);
+        } else {
+            uint32_t remain = hunk;
+            int32_t  pos    = fbase;
+            while (remain) {
+                UINT n = (remain > sizeof(file_buf)) ? (UINT)sizeof(file_buf)
+                                                     : (UINT)remain;
+                f_read(&file_handle, file_buf, n, &br);
+                if (!br) return 0;
+                probe_write(pos, br, file_buf, 0);
+                pos    += br;
+                remain -= br;
+            }
+        }
+    }
+    return 1;
+}
+
+/* Overlay a BPS patch onto the probe windows.  SourceRead needs nothing (the
+ * windows are already seeded with the source's own bytes at those offsets),
+ * TargetRead is taken from the action stream, SourceCopy is deferred to a
+ * ROM-file read, and TargetCopy is the one case the probe cannot resolve. */
+static uint8_t probe_bps(uint32_t rom_header_size, uint32_t rom_file_size,
+                         uint32_t *patched_size, uint8_t *approx) {
+    UINT br;
+    uint8_t magic[4];
+
+    f_read(&file_handle, magic, 4, &br);
+    if (br != 4 || memcmp(magic, "BPS1", 4) != 0) {
+        printf("patch probe: not a BPS file\n");
+        return 0;
+    }
+
+    bps_sb_pos = 0;
+    bps_sb_len = 0;
+    bps_decode_vli();                          /* source_size — unused */
+    uint32_t target_size   = bps_decode_vli();
+    uint32_t metadata_size = bps_decode_vli();
+    if (metadata_size) {
+        f_lseek(&file_handle, BPS_LOGICAL_POS() + metadata_size);
+        bps_sb_pos = 0;
+        bps_sb_len = 0;
+    }
+
+    *patched_size = target_size + rom_header_size;
+    if (*patched_size < rom_file_size) *patched_size = rom_file_size;
+
+    if (file_handle.fsize < 12) return 0;
+    uint32_t action_end = file_handle.fsize - 12;   /* 3 x CRC32 trailer */
+    uint32_t out = 0, source_rel = 0, target_rel = 0;
+
+    while (BPS_LOGICAL_POS() < action_end) {
+        uint32_t d      = bps_decode_vli();
+        uint8_t  action = (uint8_t)(d & 3);
+        uint32_t length = (d >> 2) + 1;
+        int32_t  fbase  = (int32_t)(out + rom_header_size);
+
+        switch (action) {
+            case 0: /* SourceRead: target[out] == source[out], already seeded */
+                out += length;
+                break;
+
+            case 1: { /* TargetRead: literal bytes from the patch stream */
+                uint32_t remain = length;
+                int32_t  pos    = fbase;
+                while (remain) {
+                    uint16_t avail = bps_sb_len - bps_sb_pos;
+                    if (avail) {
+                        if (avail > remain) avail = (uint16_t)remain;
+                        probe_write(pos, avail, bps_sb + bps_sb_pos, 0);
+                        bps_sb_pos += avail;
+                        pos        += avail;
+                        remain     -= avail;
+                        continue;
+                    }
+                    UINT n = (remain > sizeof(file_buf)) ? (UINT)sizeof(file_buf)
+                                                         : (UINT)remain;
+                    f_read(&file_handle, file_buf, n, &br);
+                    bps_sb_pos = 0;   /* fptr moved past the read-ahead buffer */
+                    bps_sb_len = 0;
+                    if (!br) return 0;
+                    probe_write(pos, br, file_buf, 0);
+                    pos    += br;
+                    remain -= br;
+                }
+                out += length;
+                break;
+            }
+
+            case 2: { /* SourceCopy: bytes from elsewhere in the source ROM */
+                uint32_t d2    = bps_decode_vli();
+                int32_t  delta = (d2 & 1) ? -(int32_t)(d2 >> 1) : (int32_t)(d2 >> 1);
+                source_rel = (uint32_t)((int32_t)source_rel + delta);
+                if (probe_hits(fbase, length)
+                    && !probe_defer(fbase, length, source_rel + rom_header_size)) {
+                    *approx = 1;
+                }
+                source_rel += length;
+                out        += length;
+                break;
+            }
+
+            case 3: { /* TargetCopy: needs target bytes the probe does not keep */
+                uint32_t d2    = bps_decode_vli();
+                int32_t  delta = (d2 & 1) ? -(int32_t)(d2 >> 1) : (int32_t)(d2 >> 1);
+                target_rel = (uint32_t)((int32_t)target_rel + delta);
+                if (probe_hits(fbase, length)) *approx = 1;
+                target_rel += length;
+                out        += length;
+                break;
+            }
+        }
+    }
+    return 1;
+}
+
+/* Fill every probed window with the unpatched ROM's own bytes, then replay
+ * any deferred SourceCopy reads.  Both need the ROM file, and neither may
+ * run while the patch file is open. */
+static uint8_t probe_read_rom(const uint8_t *rom_path, uint8_t fixups_only) {
+    UINT br;
+    file_open((uint8_t *)rom_path, FA_READ);
+    if (file_res != FR_OK) {
+        printf("patch probe: cannot open ROM %s (%d)\n", rom_path, file_res);
+        return 0;
+    }
+    if (!fixups_only) {
+        for (uint8_t i = 0; i < probe_nranges; i++) {
+            if (probe_ranges[i].addr >= file_handle.fsize) continue;
+            f_lseek(&file_handle, probe_ranges[i].addr);
+            f_read(&file_handle, probe_data + probe_ranges[i].off,
+                   probe_ranges[i].len, &br);
+        }
+    } else {
+        for (uint8_t i = 0; i < probe_nfixups; i++) {
+            if (probe_fixups[i].src >= file_handle.fsize) continue;
+            f_lseek(&file_handle, probe_fixups[i].src);
+            f_read(&file_handle, probe_data + probe_fixups[i].dst,
+                   probe_fixups[i].len, &br);
+        }
+    }
+    file_close();
+    file_res = FR_OK;
+    return 1;
+}
+
+/* Lay out the windows smc_id() will ask for.  Called twice: the first round
+ * covers the six header slots, the second adds the reset-vector byte each of
+ * them turned out to point at (that address is only known once the patched
+ * header bytes are in hand). */
+static uint8_t probe_set_ranges(const uint32_t *addrs, const uint16_t *lens,
+                                uint8_t n) {
+    uint16_t total = 0;
+    if (n > PROBE_MAX_RANGES) return 0;
+    for (uint8_t i = 0; i < n; i++) {
+        probe_ranges[i].addr = addrs[i];
+        probe_ranges[i].len  = lens[i];
+        probe_ranges[i].off  = total;
+        total += lens[i];
+        if (total > PROBE_DATA_SIZE) return 0;
+    }
+    probe_nranges = n;
+    memset(probe_data, 0, total);
+    return 1;
+}
+
+/* One reconstruction round: seed from the ROM, overlay the patch, replay
+ * deferred source reads. */
+static uint8_t probe_run(const uint8_t *patch_path, const uint8_t *rom_path,
+                         uint32_t rom_header_size, uint32_t rom_file_size,
+                         uint32_t *patched_size, uint8_t *approx) {
+    probe_nfixups = 0;
+    if (!probe_read_rom(rom_path, 0)) return 0;
+
+    file_open((uint8_t *)patch_path, FA_READ);
+    if (file_res != FR_OK) {
+        printf("patch probe: cannot open patch %s (%d)\n", patch_path, file_res);
+        return 0;
+    }
+    uint8_t ok = patch_is_bps(patch_path)
+               ? probe_bps(rom_header_size, rom_file_size, patched_size, approx)
+               : probe_ips(rom_header_size, rom_file_size, patched_size);
+    file_close();
+    if (!ok) return 0;
+
+    if (probe_nfixups && !probe_read_rom(rom_path, 1)) return 0;
+    return 1;
+}
+
+uint8_t patch_probe_header(const uint8_t *patch_path, const uint8_t *rom_path,
+                           uint32_t rom_header_size, uint32_t rom_file_size,
+                           uint32_t *patched_size, uint8_t *approx) {
+    uint32_t addrs[PROBE_MAX_RANGES];
+    uint16_t lens[PROBE_MAX_RANGES];
+    uint8_t  n;
+
+    probe_ready = 0;
+    *approx     = 0;
+    *patched_size = rom_file_size;
+
+    /* Round 1: the six candidate header slots. */
+    for (n = 0; n < SMC_HDR_SLOTS; n++) {
+        addrs[n] = hdr_addr[n];
+        lens[n]  = sizeof(snes_header_t);
+    }
+    if (!probe_set_ranges(addrs, lens, n)) return 0;
+    if (!probe_run(patch_path, rom_path, rom_header_size, rom_file_size,
+                   patched_size, approx))
+        return 0;
+
+    /* Round 2: add the byte each slot's reset vector points at.  smc_headerscore()
+     * scores the opcode found there, and the address depends on header bytes we
+     * only have after round 1, so the windows have to be rebuilt and refilled. */
+    for (uint8_t i = 0; i < SMC_HDR_SLOTS; i++) {
+        const snes_header_t *h =
+            (const snes_header_t *)(probe_data + probe_ranges[i].off);
+        uint16_t header_offset = ((hdr_addr[i] & 0xfff) == 0x1b0) ? 0x200 : 0;
+        uint16_t resetvector   = h->vect_reset;
+        addrs[SMC_HDR_SLOTS + i] =
+            (((hdr_addr[i] - header_offset) & ~0x7fffUL) | (resetvector & 0x7fff))
+            + header_offset;
+        lens[SMC_HDR_SLOTS + i] = 1;
+    }
+    n = 2 * SMC_HDR_SLOTS;
+    if (!probe_set_ranges(addrs, lens, n)) return 0;
+    probe_nfixups = 0;
+    *approx = 0;
+    if (!probe_run(patch_path, rom_path, rom_header_size, rom_file_size,
+                   patched_size, approx))
+        return 0;
+
+    probe_ready = 1;
+    printf("patch probe: patched size 0x%lx%s\n", (unsigned long)*patched_size,
+           *approx ? " (approximate)" : "");
+    return 1;
+}
+
+uint16_t patch_probe_read(void *buf, uint32_t addr, uint16_t size) {
+    uint8_t *tgt = buf;
+    uint32_t a1  = addr + size;
+    uint8_t  hit = 0;
+
+    memset(tgt, 0, size);
+    if (!probe_ready) return size;
+
+    for (uint8_t i = 0; i < probe_nranges; i++) {
+        uint32_t r0 = probe_ranges[i].addr, r1 = r0 + probe_ranges[i].len;
+        if (a1 <= r0 || addr >= r1) continue;
+        uint32_t s = (addr > r0) ? addr : r0;
+        uint32_t e = (a1 < r1) ? a1 : r1;
+        memcpy(tgt + (s - addr), probe_data + probe_ranges[i].off + (s - r0), e - s);
+        if (s == addr && e == a1) hit = 1;
+    }
+    if (!hit)
+        printf("patch probe: read 0x%lx+%u outside probed windows\n",
+               (unsigned long)addr, (unsigned)size);
+    return size;
+}
+
 uint32_t patch_apply(uint32_t sram_addr, uint8_t index, uint32_t rom_base_addr,
                      uint32_t original_rom_size, uint32_t rom_header_size) {
     if (index < 1 || index > IPS_MAX_PATCHES) return 0;
@@ -669,17 +1119,7 @@ uint32_t patch_apply(uint32_t sram_addr, uint8_t index, uint32_t rom_base_addr,
                   sram_addr + 512 + (uint32_t)(index - 1) * IPS_PATH_LEN,
                   sizeof(path));
 
-    const char *dot = NULL;
-    for (const char *p = (const char *)path; *p; p++)
-        if (*p == '.') dot = p;
-
-    if (dot) {
-        char e0 = dot[1], e1 = dot[2], e2 = dot[3];
-        if (e0 >= 'a' && e0 <= 'z') e0 -= 32;
-        if (e1 >= 'a' && e1 <= 'z') e1 -= 32;
-        if (e2 >= 'a' && e2 <= 'z') e2 -= 32;
-        if (e0 == 'B' && e1 == 'P' && e2 == 'S')
-            return bps_apply(sram_addr, index, rom_base_addr, original_rom_size);
-    }
+    if (patch_is_bps(path))
+        return bps_apply(sram_addr, index, rom_base_addr, original_rom_size);
     return ips_apply(sram_addr, index, rom_base_addr, original_rom_size, rom_header_size);
 }

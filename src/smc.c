@@ -34,11 +34,53 @@
 #include "fpga.h"
 #include "cfg.h"
 #include "memory.h"
+#include "patch.h"
 
 extern cfg_t CFG;
 snes_romprops_t romprops;
 
-uint32_t hdr_addr[6] = {0xffb0, 0x101b0, 0x7fb0, 0x81b0, 0x40ffb0, 0x4101b0};
+uint32_t hdr_addr[SMC_HDR_SLOTS] = {0xffb0, 0x101b0, 0x7fb0, 0x81b0, 0x40ffb0, 0x4101b0};
+
+/* smc_id() normally reads the cartridge header out of the open ROM file.  Two
+   other sources exist so the *patched* cartridge can be identified as well:
+
+     SMC_SRC_SDRAM  the image already streamed into SDRAM at smc_src_base,
+                    used after patching to check what the patch produced.
+     SMC_SRC_PROBE  the reconstruction patch.c builds from the ROM file and
+                    the patch file, used before the FPGA is configured so the
+                    right core is picked the first time.
+
+   In the default file mode every access is byte-identical to the original
+   code path.  A mode enum rather than a "base != 0" test is required because
+   the SDRAM base is SRAM_ROM_ADDR == 0x000000. */
+#define SMC_SRC_FILE  0
+#define SMC_SRC_SDRAM 1
+#define SMC_SRC_PROBE 2
+
+static uint8_t  smc_src_mode = SMC_SRC_FILE;
+static uint32_t smc_src_base = 0;
+static uint32_t smc_src_size = 0;
+
+#define SMC_FSIZE() (smc_src_mode ? smc_src_size : file_handle.fsize)
+
+static UINT smc_readblock(void* buf, uint32_t addr, uint16_t size, uint32_t file_offset) {
+  switch(smc_src_mode) {
+    case SMC_SRC_SDRAM:
+      /* The MCU memory window is not ROM-masked, so a read past the end of the
+         streamed image would return whatever the previous load left in those
+         cells.  Report those as zeroes instead of stale data. */
+      if(addr + size > smc_src_size) {
+        memset(buf, 0, size);
+        return size;
+      }
+      sram_readblock(buf, smc_src_base + addr, size);
+      return size;
+    case SMC_SRC_PROBE:
+      return patch_probe_read(buf, addr + file_offset, size);
+    default:
+      return file_readblock(buf, addr + file_offset, size);
+  }
+}
 
 uint8_t isFixed(uint8_t* data, int size, uint8_t value) {
   uint8_t res = 1;
@@ -98,7 +140,7 @@ void smc_id(snes_romprops_t* props, uint32_t file_offset) {
   }
 
   /* restore the chosen one */
-  file_readblock(header, hdr_addr[score_idx] + file_offset, sizeof(snes_header_t));
+  smc_readblock(header, hdr_addr[score_idx], sizeof(snes_header_t), file_offset);
 
   if(header->name[0x13] == 0x00 || header->name[0x13] == 0xff) {
     if(header->name[0x14] == 0x00) {
@@ -229,7 +271,7 @@ void smc_id(snes_romprops_t* props, uint32_t file_offset) {
       /* S-DD1 */
       if(header->carttype == 0x43 || header->carttype == 0x45) {
         /* Not really S-DD1 but Star Ocean 96MBit */
-        if(file_handle.fsize == 0xc00200) {
+        if(SMC_FSIZE() == 0xc00200) {
           props->mapper_id = 6;
         }
         /* actual S-DD1 */
@@ -272,7 +314,7 @@ void smc_id(snes_romprops_t* props, uint32_t file_offset) {
           break;
         case 2:
         case 3:
-          if(file_handle.fsize > 0x800200) {
+          if(SMC_FSIZE() > 0x800200) {
             props->mapper_id = 6; /* SO96 interleaved */
           } else {
             props->mapper_id = 1; /* (Ex)LoROM */
@@ -296,8 +338,8 @@ void smc_id(snes_romprops_t* props, uint32_t file_offset) {
   if(header->romsize == 0 || header->romsize > 13) {
     props->romsize_bytes = 1024;
     header->romsize = 0;
-    if(file_handle.fsize >= 1024) {
-      while(props->romsize_bytes < file_handle.fsize-1) {
+    if(SMC_FSIZE() >= 1024) {
+      while(props->romsize_bytes < SMC_FSIZE()-1) {
         header->romsize++;
         props->romsize_bytes <<= 1;
       }
@@ -339,6 +381,25 @@ void smc_id(snes_romprops_t* props, uint32_t file_offset) {
   props->header_address = hdr_addr[score_idx] - props->offset;
 }
 
+void smc_id_sdram(snes_romprops_t* props, uint32_t sram_base, uint32_t rom_size) {
+  smc_src_mode = SMC_SRC_SDRAM;
+  smc_src_base = sram_base;
+  smc_src_size = rom_size;
+  smc_id(props, 0);
+  smc_src_mode = SMC_SRC_FILE;
+  smc_src_base = 0;
+  smc_src_size = 0;
+}
+
+void smc_id_probe(snes_romprops_t* props, uint32_t probe_size, uint32_t file_offset) {
+  smc_src_mode = SMC_SRC_PROBE;
+  smc_src_base = 0;
+  smc_src_size = probe_size;
+  smc_id(props, file_offset);
+  smc_src_mode = SMC_SRC_FILE;
+  smc_src_size = 0;
+}
+
 uint8_t smc_headerscore(uint32_t addr, snes_header_t* header, uint32_t file_offset) {
   int score=0;
   uint8_t reset_inst;
@@ -348,8 +409,19 @@ uint8_t smc_headerscore(uint32_t addr, snes_header_t* header, uint32_t file_offs
   } else {
     header_offset = 0;
   }
-  if((file_readblock(header, addr + file_offset, sizeof(snes_header_t)) < sizeof(snes_header_t))
-     || file_res) {
+  if(smc_src_mode == SMC_SRC_SDRAM) {
+    /* The image in SDRAM has its copier header stripped, so the +0x200 mirror
+       of each slot does not exist there and must never win a score. */
+    if(header_offset) {
+      return 0;
+    }
+    /* Reject slots that do not fit inside the streamed image at all. */
+    if(addr + sizeof(snes_header_t) > smc_src_size) {
+      return 0;
+    }
+  }
+  if((smc_readblock(header, addr, sizeof(snes_header_t), file_offset) < sizeof(snes_header_t))
+     || (smc_src_mode == SMC_SRC_FILE && file_res)) {
     return 0;
   }
   uint8_t mapper = header->map & ~0x10;
@@ -384,7 +456,7 @@ uint8_t smc_headerscore(uint32_t addr, snes_header_t* header, uint32_t file_offs
   if((addr-header_offset) == 0x007fb0 && mapper == 0x22) score += 2;
   if((addr-header_offset) == 0x40ffb0 && mapper == 0x25) score += 2;
 
-  file_readblock(&reset_inst, file_addr + file_offset, 1);
+  smc_readblock(&reset_inst, file_addr, 1, file_offset);
   switch(reset_inst) {
     case 0x78: /* sei */
     case 0x18: /* clc */

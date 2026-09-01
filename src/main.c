@@ -311,6 +311,11 @@ int main(void) {
             printf("Patch SRM source: %s\n", current_ips_srm_source);
           }
           filesize = load_rom(file_lfn, SRAM_ROM_ADDR, LOADROM_WITH_SRAM | LOADROM_WITH_RESET | LOADROM_WAIT_SNES);
+          /* load_rom() refuses a ROM it cannot read -- and a patch it cannot
+             read -- before it touches the FPGA, so the menu is still running.
+             Stay in the menu loop and let it show the error instead of leaving
+             for the SNES main loop with nothing loaded. */
+          if(!filesize) { file_res = FR_OK; cmd = 0; }
           break;
         case SNES_CMD_QUERY_IPS_PATCHES: {
           uint8_t qpath[256];

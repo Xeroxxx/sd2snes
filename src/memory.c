@@ -57,6 +57,17 @@ char* hex = "0123456789ABCDEF";
 
 uint8_t current_ips_srm_source[256];
 
+/* State for the one-shot reload that recovers from a patch whose cartridge
+   type could not be predicted before the FPGA was configured.  See the
+   "reconcile" block at the end of load_rom(): the recursive call runs with
+   patch_reload_active set and takes its cartridge properties from
+   patch_reload_props instead of from the (still unpatched) file header. */
+static uint8_t         patch_reload_active = 0;  /* inner pass of a reload */
+static uint8_t         patch_reload_force  = 0;  /* take props from the snapshot */
+static snes_romprops_t patch_reload_props;
+static uint32_t        patch_reload_size;
+static uint8_t         patch_reload_index;
+
 extern snes_romprops_t romprops;
 extern uint32_t saveram_crc_old, saveram_crc, saveram_offset;
 extern sgb_romprops_t sgb_romprops;
@@ -275,6 +286,66 @@ uint32_t load_rom(uint8_t* filename, uint32_t base_addr, uint8_t flags) {
   filesize = file_handle.fsize;
   smc_id(&romprops, file_offset);
   file_close();
+
+  /* ---- identify what the PATCHED cartridge will be -------------------
+     Everything below this point -- the FPGA core, the mapper, the ROM and
+     SaveRAM masks -- is chosen from the header that was just read out of the
+     unpatched file.  A patch is free to change all of it: SA-1 / Super FX
+     conversion hacks swap the coprocessor, expansion hacks change the mapper,
+     others change the RAM size.  Identifying only afterwards would mean
+     reconfiguring the FPGA, which wipes SDRAM and forces a second full
+     stream-and-patch pass.
+
+     So reconstruct the header the patch is going to produce -- from the two
+     files, without touching SDRAM -- and identify from that instead.  The
+     right core is then configured before the ROM is streamed and the patch
+     runs exactly once.  The result is re-checked against the patched image in
+     SDRAM further down, so a wrong guess costs the reload it was avoiding but
+     can never boot a mismatched configuration. */
+  if(patch_reload_active) {
+    /* Inner pass of a reload.  patch_reload_index says whether the patch is
+       applied again (a wrong prediction) or dropped (the patch failed), and
+       patch_reload_force says whether to keep identifying from the file --
+       which is what the unpatched image needs -- or to take the cartridge type
+       that was measured from the patched image, since the file still holds the
+       unpatched header and smc_id() would just pick the old type again. */
+    ips_pending_index = patch_reload_index;
+    if(patch_reload_force) {
+      /* Keep the file's own copier offset: that describes how to stream the
+         file, not what the patched cartridge is. */
+      uint32_t f_offset = romprops.offset;
+      romprops = patch_reload_props;
+      romprops.offset = f_offset;
+      filesize = patch_reload_size;
+    }
+    printf("patch: reload pass (patch %s)\n",
+           patch_reload_index ? "re-applied" : "dropped");
+  } else if(ips_pending_index > 0 && current_ips_srm_source[0]
+            && !(flags & LOADROM_WITH_COMBO) && !sgb_romprops.has_sgb) {
+    uint32_t patched_size = filesize;
+    uint8_t approx = 0;
+    if(patch_probe_header(current_ips_srm_source, filename,
+                          romprops.offset & 0xFFFFF, filesize,
+                          &patched_size, &approx)) {
+      smc_id_probe(&romprops, patched_size, file_offset);
+      filesize = patched_size;
+      printf("patched rom header map: %02x; mapper id: %d\n",
+             romprops.header.map, romprops.mapper_id);
+    } else {
+      /* The patch is missing or malformed.  Bail out here, while the FPGA is
+         still running the menu core and the menu can still show the error --
+         a few lines further down the menu ROM is gone. */
+      printf("patch: cannot read %s, aborting load\n", current_ips_srm_source);
+      snes_menu_errmsg(MENU_ERR_SUPPLFILE, (void*)current_ips_srm_source);
+      file_res = FR_OK;
+      ips_pending_index = 0;
+      return 0;
+    }
+  }
+  /* Cartridge properties exactly as identification produced them.  Everything
+     below mutates romprops for combo/SGB/SA-1 special cases, so the post-patch
+     check compares against this snapshot rather than against the live copy. */
+  snes_romprops_t props_id = romprops;
 
   if(flags & LOADROM_WITH_COMBO) {
     printf("Combo Transition...");
@@ -533,7 +604,20 @@ uint32_t load_rom(uint8_t* filename, uint32_t base_addr, uint8_t flags) {
     /* Apply IPS patch to the ROM in SRAM while the SNES is in hardware reset.
        ips_pending_index is set by the CMD_LOADROM handler in main.c before
        calling load_rom().  We consume+clear it here. */
+    uint8_t patch_index = ips_pending_index;   /* kept for the reload path */
+    uint8_t patch_failed = 0;
     if(ips_pending_index > 0) {
+      /* On a reload the FPGA was reconfigured, which wiped SDRAM along with
+         the patch list ips_find_patches() staged at SRAM_IPS_LIST_ADDR.  The
+         path itself survived in MCU RAM, so put it back in the slot
+         patch_apply() reads -- otherwise the re-patch would open an empty
+         path and silently leave the ROM unpatched. */
+      if(patch_reload_active && current_ips_srm_source[0]) {
+        sram_writeblock(current_ips_srm_source,
+                        SRAM_IPS_LIST_ADDR + 512
+                          + (uint32_t)(ips_pending_index - 1) * IPS_PATH_LEN,
+                        (uint16_t)(strlen((char*)current_ips_srm_source) + 1));
+      }
       /* Dispatch to ips_apply or bps_apply based on the patch file extension.
          For IPS: pass the copier-header size so offset correction works when
          the IPS was authored for a headered ROM.  For combo ROMs
@@ -546,6 +630,7 @@ uint32_t load_rom(uint8_t* filename, uint32_t base_addr, uint8_t flags) {
                                      romprops.romsize_bytes,
                                      ips_header_size);
       ips_pending_index = 0;
+      patch_failed = (ips_end == 0);
       /* If the IPS patch wrote past the original ROM boundary (ROM expansion
          hack), expand the FPGA ROM mask so those new banks are accessible.
          romprops.romsize_bytes is always a power of 2, so a simple left-
@@ -585,6 +670,86 @@ uint32_t load_rom(uint8_t* filename, uint32_t base_addr, uint8_t flags) {
         romprops.romsize_bytes = new_size;
         set_rom_mask(new_size - 1);
       }
+    }
+
+    /* ---- reconcile the FPGA with the image actually in SDRAM -----------
+       The core, mapper and masks were configured from the header the probe
+       predicted (or, without a patch, from the file's own header).  Read the
+       header back out of the patched image and check.  This costs about a
+       kilobyte of SDRAM reads and turns a wrong prediction into a slower boot
+       instead of a broken one. */
+    if(patch_index && !patch_failed && !patch_reload_active) {
+      /* Identify straight into the reload snapshot: if the check below decides
+         a reload is needed, the properties to reload with are already there,
+         and load_rom()'s frame stays one snes_romprops_t lighter -- it can
+         recurse, and main RAM is 16 KB. */
+      snes_romprops_t* measured = &patch_reload_props;
+      smc_id_sdram(measured, SRAM_ROM_ADDR + romprops.load_address,
+                   romprops.romsize_bytes);
+      const uint8_t* core_now = props_id.fpga_conf ? props_id.fpga_conf : FPGA_BASE;
+      const uint8_t* core_new = measured->fpga_conf ? measured->fpga_conf : FPGA_BASE;
+
+      if(core_new != core_now
+         || measured->ramsize_bytes != props_id.ramsize_bytes
+         || measured->srambase      != props_id.srambase
+         || measured->load_address  != props_id.load_address) {
+        /* Wrong FPGA core, or SaveRAM geometry that was already used to size
+           and load the .srm.  Reconfiguring wipes SDRAM, so the ROM has to be
+           streamed and patched again -- but under the right configuration this
+           time.  Keep the SNES in reset across the reload: the handshake for
+           this pass is already done, so LOADROM_WAIT_SNES is dropped and
+           LOADROM_WITH_FPGA is added, because a cartridge that no longer needs
+           a coprocessor has fpga_conf == NULL and would otherwise skip
+           fpga_pgm() and stay on the old core. */
+        printf("patch: predicted cartridge was wrong, reloading\n");
+        patch_reload_size   = romprops.romsize_bytes + (romprops.offset & 0xFFFFF);
+        patch_reload_index  = patch_index;
+        patch_reload_force  = 1;   /* patch_reload_props == *measured */
+        patch_reload_active = 1;
+        uint32_t r = load_rom(filename, base_addr,
+                              (flags & ~LOADROM_WAIT_SNES)
+                                | LOADROM_WITH_RESET | LOADROM_WITH_FPGA);
+        patch_reload_active = 0;
+        /* The recursive call ends with its own deassert_reset(); if it bailed
+           out before reaching it the SNES is still held in reset from this
+           pass, so release it rather than leaving the console frozen. */
+        if(!r) deassert_reset();
+        return r;
+      }
+
+      /* Same core and same SaveRAM: a mapper or ROM-size mismatch only needs
+         the corresponding FPGA registers re-pointed, no reload. */
+      if(measured->mapper_id != props_id.mapper_id) {
+        printf("patch: mapper %d -> %d\n", props_id.mapper_id, measured->mapper_id);
+        romprops.mapper_id = measured->mapper_id;
+        set_mapper(romprops.mapper_id);
+      }
+      if(measured->romsize_bytes > romprops.romsize_bytes) {
+        printf("patch: romsize %lx -> %lx\n",
+               romprops.romsize_bytes, measured->romsize_bytes);
+        romprops.romsize_bytes = measured->romsize_bytes;
+        set_rom_mask(romprops.romsize_bytes - 1);
+      }
+    }
+
+    if(patch_failed && !patch_reload_active) {
+      /* The patch aborted part-way through, so SDRAM holds a half-written image
+         and the FPGA may be configured for a cartridge that image is not.
+         Reload with the patch dropped: identification then runs on the file
+         itself and produces exactly what the unpatched ROM needs. */
+      printf("patch: apply failed, reloading the unpatched ROM\n");
+      /* The save file is named after the patch; the vanilla ROM must not write
+         into it, so drop the override before reloading. */
+      current_ips_srm_source[0] = '\0';
+      patch_reload_index  = 0;
+      patch_reload_force  = 0;
+      patch_reload_active = 1;
+      uint32_t r = load_rom(filename, base_addr,
+                            (flags & ~LOADROM_WAIT_SNES)
+                              | LOADROM_WITH_RESET | LOADROM_WITH_FPGA);
+      patch_reload_active = 0;
+      if(!r) deassert_reset();
+      return r;
     }
     deassert_reset();
   }

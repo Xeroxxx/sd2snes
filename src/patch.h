@@ -68,6 +68,67 @@ uint32_t ips_apply(uint32_t sram_addr, uint8_t index, uint32_t rom_base_addr,
 uint32_t bps_apply(uint32_t sram_addr, uint8_t index, uint32_t rom_base_addr,
                    uint32_t original_rom_size);
 
+/* ------------------------------------------------------------------
+ * Pre-patch header probe
+ *
+ * load_rom() must choose the FPGA core, the mapper and the ROM/RAM masks
+ * from the cartridge header *before* the ROM is streamed into SDRAM, but a
+ * patch is free to change that header: SA-1 / Super FX conversion hacks
+ * swap the coprocessor, expansion hacks change the mapper, others change
+ * the RAM size.  Deriving the real header only after patching costs a
+ * second full stream-and-patch pass (~15 s for a 4 MB BPS target).
+ *
+ * patch_probe_header() instead reconstructs just the bytes smc_id() looks
+ * at -- the six candidate header slots plus the reset-vector byte each of
+ * them points at -- directly from the ROM file and the patch file, with no
+ * SDRAM traffic at all.  smc_id() then identifies the patched cartridge up
+ * front, the correct core is configured the first time, and the patch runs
+ * exactly once.
+ *
+ * Offsets are in ROM-FILE space (they include the copier header when the
+ * image has one), matching the addresses smc_headerscore() uses.
+ *
+ * The reconstruction is exact for IPS, and for BPS it is exact for
+ * SourceRead, TargetRead and SourceCopy.  A BPS TargetCopy landing inside a
+ * probed window would need target bytes the probe does not track; those
+ * keep the original ROM's contents and *approx is set to 1.  load_rom()
+ * re-checks the result against the patched image in SDRAM afterwards, so an
+ * approximate probe can never boot the wrong configuration -- it only costs
+ * the reload it was trying to avoid.
+ * ------------------------------------------------------------------ */
+
+/*
+ * patch_probe_header
+ *   patch_path      full SD path of the .ips/.bps file
+ *   rom_path        full SD path of the ROM the patch applies to
+ *   rom_header_size copier-header size of the ROM image (0 or 512)
+ *   rom_file_size   size of the unpatched ROM file
+ *   patched_size    out: size of the patched image in ROM-file terms
+ *                        (i.e. including rom_header_size)
+ *   approx          out: 1 if part of a probed window could not be
+ *                        reconstructed exactly
+ *
+ *   Returns 1 when the patch file was opened and parsed and the probe
+ *   buffer is populated, 0 when the patch is missing or malformed -- in
+ *   which case load_rom() can abort while the menu is still alive.
+ *
+ *   On success the probed bytes are readable through patch_probe_read()
+ *   until the next call to patch_probe_header().
+ */
+uint8_t patch_probe_header(const uint8_t *patch_path, const uint8_t *rom_path,
+                           uint32_t rom_header_size, uint32_t rom_file_size,
+                           uint32_t *patched_size, uint8_t *approx);
+
+/*
+ * patch_probe_read
+ *   Serve size bytes of the probed (patched) image at ROM-file offset addr.
+ *   Bytes outside every probed window are returned as 0 -- the probe covers
+ *   exactly what smc_id() asks for, so that should not happen; it is
+ *   reported on the console if it does.
+ *   Returns the number of bytes written to buf (always size).
+ */
+uint16_t patch_probe_read(void *buf, uint32_t addr, uint16_t size);
+
 /*
  * patch_apply
  *   Dispatcher: reads the stored SD path for <index>, detects the format

@@ -100,7 +100,24 @@ typedef struct __attribute__ ((__packed__)) _snes_romprops {
   snes_header_t header;       /* original header from ROM image */
 } snes_romprops_t;
 
+/* Number of candidate header positions smc_id() scores.  The six entries of
+   hdr_addr[] alternate headerless / +0x200 copier-header variants of the
+   LoROM, HiROM and ExHiROM slots. */
+#define SMC_HDR_SLOTS 6
+extern uint32_t hdr_addr[SMC_HDR_SLOTS];
+
 void smc_id(snes_romprops_t*, uint32_t file_offset);
+
+/* Identify a ROM image that is already in SDRAM at sram_base (rom_size bytes,
+   copier header stripped) rather than in a file.  Used after patching to check
+   what the patched image actually turned out to be. */
+void smc_id_sdram(snes_romprops_t* props, uint32_t sram_base, uint32_t rom_size);
+
+/* Identify the image a pending patch will produce, reading through the probe
+   in patch.c.  patch_probe_header() must have succeeded first; probe_size is
+   the patched image's size in ROM-file terms. */
+void smc_id_probe(snes_romprops_t* props, uint32_t probe_size, uint32_t file_offset);
+
 uint8_t smc_headerscore(uint32_t addr, snes_header_t* header, uint32_t file_offset);
 
 #endif
